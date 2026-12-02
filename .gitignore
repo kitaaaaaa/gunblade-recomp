@@ -1,0 +1,21 @@
+# Whitelist: no ROM data, dumps, generated code, the ADI manual or SDL binaries.
+*
+!.gitignore
+!build.sh
+!discover_loop.sh
+!src/
+!src/**
+!tests/
+!tests/*.c
+!tools/
+!tools/*.py
+!docs/
+!docs/*.md
+# addresses the recompilers need beyond what they find on their own (found by discover_loop.sh)
+!work/
+!work/i960_known_entries.txt
+!work/m68k_known_entries.txt
+# scripts that build the recompilers' input images from the ROMs
+!work/mkprog.py
+!work/mkcode.py
+!work/mksnd.py
