@@ -102,7 +102,7 @@ def crawl_function(img, entry):
             op = w >> 24
             if ln == 8 and op == 0x8c:   # lda CONST: possible code pointer
                 v = img.word(a + 4)
-                if is_code_addr(v) and v & 15 == 0:
+                if is_code_addr(v):   # any word-aligned code address: Gunblade loads continuations too (lda 0x6DCC4; bx at 0x6DC90)
                     ptrs.add(v)
             if k == 'call':
                 calls.add(info['target']); resumes.add(a + ln)
@@ -137,17 +137,17 @@ def crawl_function(img, entry):
 
 
 def data_pointers(img):
-    """Words anywhere in program ROM that point at a likely function start: a 16-byte-aligned code
-    address whose previous word is ret or zero padding (how the compiler lays out functions here)."""
+    """Words anywhere in program ROM that point at a 16-byte-aligned code address (a likely function start)."""
     out = set()
     rom_end = 0x100000
     for a in range(0, rom_end - 3, 4):
         v = img.word(a)
         if v & 15 or not is_code_addr(v) or v < 0x800:
             continue
-        prev = img.word(v - 4)
-        if prev in (0x0a000000, 0):
-            out.add(v)
+        # Gunblade: functions can follow a data table directly (0x4F630, reached through the record tables at
+        # 0x59F00-0x5A4F0), so the word before is not required to be ret or padding; a candidate that does not
+        # decode as code is dropped by discover()
+        out.add(v)
     return out
 
 
