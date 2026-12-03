@@ -20,27 +20,35 @@ static LARGE_INTEGER freq, next_tick;
 static double frame_ticks;
 static uint64_t shot_frame;
 static const char *shot_path;
+static uint64_t shots_every; static const char *shots_dir;   /* --shots N dir: a BMP every N frames, keep running */
+static FILE *rec;   /* M2_RECORD=<command>: every frame as raw bottom-up BGR24 piped to that command (e.g. ffmpeg) */
+static void rec_close(void)
+{
+    extern void snd_close_wav(void);
+    if (rec) { _pclose(rec); rec = NULL; }
+    snd_close_wav();
+}
 
-static void save_shot(int w, int h)
+static void save_shot(int w, int h, const char *path, int quit)
 {
     int stride = (w * 3 + 3) & ~3;
     uint8_t *px = malloc((size_t)stride * h);
     glPixelStorei(GL_PACK_ALIGNMENT, 4);
     glReadBuffer(GL_BACK);
     glReadPixels(0, 0, w, h, 0x80E0 /* GL_BGR */, GL_UNSIGNED_BYTE, px);
-    FILE *f = fopen(shot_path, "wb");
+    FILE *f = fopen(path, "wb");
     if (f) {
         uint32_t size = 54 + (uint32_t)(stride * h);
         uint8_t hd[54] = { 'B', 'M' };
         memcpy(hd + 2, &size, 4); hd[10] = 54; hd[14] = 40;
         memcpy(hd + 18, &w, 4); memcpy(hd + 22, &h, 4); hd[26] = 1; hd[28] = 24;
         fwrite(hd, 1, 54, f); fwrite(px, 1, (size_t)stride * h, f); fclose(f);
-        printf("saved %s at frame %llu (%d polygons, %d windows)\n", shot_path, (unsigned long long)m2.frame,
+        printf("saved %s at frame %llu (%d polygons, %d windows)\n", path, (unsigned long long)m2.frame,
                m2.geo_frame.count, m2.geo_frame.windows);
         fflush(stdout);
     }
     free(px);
-    ExitProcess(0);
+    if (quit) { rec_close(); ExitProcess(0); }
 }
 
 static void toggle_fullscreen(HWND h)   /* Alt+Enter: borderless fullscreen on the window's monitor, and back */
@@ -77,6 +85,7 @@ static void on_frame(void)
     while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageA(&msg); }
     input_update(hwnd);
     { extern void script_inputs(void); script_inputs(); }   /* test runs: M2_SCRIPT (src/script.c) */
+    { extern void autoplay_inputs(void); autoplay_inputs(); }   /* M2_AUTOPLAY (src/autoplay.c) */
     RECT r;
     GetClientRect(hwnd, &r);
     /* 3D screen offsets from the tile chip's sync registers (MAME horizontal_sync_w / vertical_sync_w),
@@ -86,13 +95,25 @@ static void on_frame(void)
                    &m2.geo_frame, (const uint32_t *)m2.texram0, (const uint32_t *)m2.texram1, m2.lumaram, 84 + hs, 130 + vs,
                    NULL, NULL, NULL, NULL, NULL, NULL };
     m2video_frame(&in, r.right - r.left, r.bottom - r.top);
-    if (shot_path && m2.frame >= shot_frame) save_shot(r.right - r.left, r.bottom - r.top);
+    if (shot_path && m2.frame >= shot_frame) save_shot(r.right - r.left, r.bottom - r.top, shot_path, 1);
+    static unsigned long long rec_from = (unsigned long long)-1;   /* M2_RECFROM=<frame>: first frame written */
+    if (rec_from == (unsigned long long)-1) { const char *e = getenv("M2_RECFROM"); rec_from = e ? strtoull(e, NULL, 10) : 0; }
+    if (rec && m2.frame >= rec_from) {
+        static uint8_t *px; static int pw, ph;
+        int w = r.right - r.left, h = r.bottom - r.top;
+        if (w != pw || h != ph) { free(px); px = malloc((size_t)w * h * 3); pw = w; ph = h; }
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadBuffer(GL_BACK);
+        glReadPixels(0, 0, w, h, 0x80E0 /* GL_BGR */, GL_UNSIGNED_BYTE, px);
+        fwrite(px, 1, (size_t)w * h * 3, rec);
+    }
+    if (shots_dir && m2.frame % shots_every == 0) { char fn[512]; snprintf(fn, sizeof fn, "%s/f%06llu.bmp", shots_dir, (unsigned long long)m2.frame); save_shot(r.right - r.left, r.bottom - r.top, fn, 0); }
     SwapBuffers(dc);
     LARGE_INTEGER now;   /* pace to the board's frame rate */
     QueryPerformanceCounter(&now);
     next_tick.QuadPart += (LONGLONG)frame_ticks;
     if (now.QuadPart > next_tick.QuadPart + (LONGLONG)(frame_ticks * 4)) next_tick = now;
-    while (!shot_path && now.QuadPart < next_tick.QuadPart) {
+    while (!shot_path && !shots_dir && !rec && now.QuadPart < next_tick.QuadPart) {
         LONGLONG left = (next_tick.QuadPart - now.QuadPart) * 1000 / freq.QuadPart;
         if (left > 2) Sleep((DWORD)(left - 1));
         QueryPerformanceCounter(&now);
@@ -108,12 +129,13 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--no-gamma")) gamma = 0;
         else if (!strcmp(argv[i], "--scale") && i + 1 < argc) scale = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--shots") && i + 2 < argc) { shots_every = strtoull(argv[++i], NULL, 10); shots_dir = argv[++i]; if (!shots_every) shots_every = 1; }
         else if (!strcmp(argv[i], "--shot") && i + 2 < argc) { shot_frame = strtoull(argv[++i], NULL, 10); shot_path = argv[++i]; }
         else roms = argv[i];
     }
     if (scale < 1) scale = 1;
     CreateDirectoryA("work", NULL);
-    if (!shot_path) { freopen("work/gunblade_log.txt", "w", stderr); setvbuf(stderr, NULL, _IONBF, 0); }
+    if (!shot_path && !shots_dir) { freopen("work/gunblade_log.txt", "w", stderr); setvbuf(stderr, NULL, _IONBF, 0); }
     WNDCLASSA wc = { CS_OWNDC, wndproc, 0, 0, GetModuleHandleA(NULL), NULL, LoadCursor(NULL, IDC_CROSS), NULL, NULL, "gunblade" };
     RegisterClassA(&wc);
     RECT r = { 0, 0, 496 * scale, 384 * scale };
@@ -130,7 +152,8 @@ int main(int argc, char **argv)
     frame_ticks = (double)freq.QuadPart * 656.0 * 424.0 / 16000000.0;
     CreateDirectoryA("nvram", NULL);
     m2_init(roms, "nvram/gunblade_eeprom.bin");
-    if (!snd_start(roms, !shot_path)) fprintf(stderr, "sound board failed to start; running without sound\n");
+    { const char *rc = getenv("M2_RECORD"); if (rc) { rec = _popen(rc, "wb"); if (!rec) fprintf(stderr, "M2_RECORD: cannot start %s\n", rc); } }
+    if (!snd_start(roms, !shot_path && !shots_dir && !rec)) fprintf(stderr, "sound board failed to start; running without sound\n");
     m2.on_frame = on_frame;
     i960_run(&m2.cpu);
     return 0;

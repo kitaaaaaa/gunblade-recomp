@@ -159,6 +159,8 @@ static void timer_write(int i, uint32_t v)
 }
 
 static void uart_pins(void);
+static void comm_tick(void);
+static int link_node;
 
 void m2_scheduler(I960 *c)
 {
@@ -191,6 +193,7 @@ void m2_scheduler(I960 *c)
             m2.geo_frames++;
         }
         if (m2.intena & 1) { m2.intreq |= 1; irq_update(); }
+        if (link_node >= 0) comm_tick();   /* MAME: m_m2comm->check_vint_irq() after the vblank interrupt */
         if (m2.on_frame) m2.on_frame();
         next = (int64_t)m2.next_vblank;
         for (int i = 0; i < 4; i++)
@@ -206,12 +209,198 @@ void m2_scheduler(I960 *c)
 static uint8_t comm_shared[0x4000];
 static uint8_t comm_cn, comm_fg, comm_zfg;
 
+/* Two boards linked (M2_LINK=<name>:<0|1>, one process per board). The link board's firmware is modelled as MAME's
+ * M2COMM_SIMULATION (ref/mame/m2comm.cpp: cn_w, comm_tick at vblank, read_fg on FG reads, frame sync on), with its
+ * TCP sockets replaced by two one-way message queues in a shared memory block "Local\m2link_<name>". A board's
+ * "sockets" count as connected once the other board has enabled its link board (MAME opens them in comm_tick). */
+#define LINK_MSG 0x1000          /* bytes per queued frame (MAME dataSize = frameSize + 1 = 0xE01 for frameSize 0xE00) */
+#define LINK_SLOTS 256
+typedef struct { volatile LONG head, tail; uint8_t msg[LINK_SLOTS][LINK_MSG]; } LinkQueue;
+typedef struct { volatile LONG listening[2]; LinkQueue q[2]; } LinkShm;   /* q[n] = messages to board n */
+static LinkShm *link_shm;
+static int link_node = -1;       /* -1: no link (empty slot / passive model); set by link_init */
+static int link_enable, link_id, link_alive, link_count, link_timer, link_zfg_delay;
+static const int link_framesync = 1, link_frameoffset = 0x1c0;
+static uint8_t link_buf[LINK_MSG];
+static int link_log;   /* DEBUG: M2_LINKLOG=1 prints the control messages and state changes */
+
+int m2_link_on(void) { return link_node >= 0; }
+
+static void link_init(void)
+{
+    const char *e = getenv("M2_LINK");
+    if (!e) return;
+    const char *colon = strrchr(e, ':');
+    if (!colon) { fprintf(stderr, "M2_LINK=<name>:<0|1>\n"); exit(2); }
+    char name[200];
+    snprintf(name, sizeof name, "Local\\m2link_%.*s", (int)(colon - e), e);
+    link_node = atoi(colon + 1) & 1;
+    link_log = getenv("M2_LINKLOG") != NULL;
+    HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(LinkShm), name);
+    if (!h) { fprintf(stderr, "M2_LINK: CreateFileMapping failed\n"); exit(2); }
+    link_shm = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(LinkShm));
+    if (!link_shm) { fprintf(stderr, "M2_LINK: MapViewOfFile failed\n"); exit(2); }
+    link_shm->listening[link_node] = 0;
+    link_shm->q[link_node].head = link_shm->q[link_node].tail = 0;
+    fprintf(stderr, "link: board %d on %s\n", link_node, name);
+}
+
+static int link_connected(void) { return link_shm->listening[link_node] && link_shm->listening[link_node ^ 1]; }
+
+static int read_frame(int dataSize)   /* MAME read_frame: one whole message, or 0 */
+{
+    LinkQueue *q = &link_shm->q[link_node];
+    if (q->tail == q->head) return 0;
+    memcpy(link_buf, q->msg[q->tail % LINK_SLOTS], (size_t)dataSize);
+    MemoryBarrier();
+    q->tail++;
+    if (link_log && link_buf[0] >= 0xfc) fprintf(stderr, "link: frame %llu recv %02x %02x %02x\n", (unsigned long long)m2.frame, link_buf[0], link_buf[1], link_buf[2]);
+    return dataSize;
+}
+
+static void send_frame(int dataSize)  /* MAME send_frame; a full queue waits for the other board to read */
+{
+    if (link_log && link_buf[0] >= 0xfc) fprintf(stderr, "link: frame %llu send %02x %02x %02x (connected %d)\n", (unsigned long long)m2.frame, link_buf[0], link_buf[1], link_buf[2], link_connected());
+    if (!link_connected()) return;
+    LinkQueue *q = &link_shm->q[link_node ^ 1];
+    while (q->head - q->tail >= LINK_SLOTS) Sleep(1);
+    memcpy(q->msg[q->head % LINK_SLOTS], link_buf, (size_t)dataSize);
+    MemoryBarrier();
+    q->head++;
+}
+
+static void send_data(int frameType, int frameStart, int frameSize, int dataSize)
+{
+    link_buf[0] = (uint8_t)frameType;
+    for (int i = 0; i < frameSize; i++) link_buf[1 + i] = comm_shared[frameStart + i];
+    send_frame(dataSize);
+}
+
+static void link_frame_size(int *frameStart, int *frameSize, int *frameOffset, int *dataSize)
+{
+    *frameStart = 0x2000;
+    *frameSize = comm_shared[0x13] << 8 | comm_shared[0x12];
+    *frameOffset = *frameStart | comm_shared[0x15] << 8 | comm_shared[0x14];
+    *dataSize = *frameSize + 1;
+    if (*dataSize > LINK_MSG || *frameOffset + *frameSize > 0x4000) { fprintf(stderr, "link: frame size %x offset %x out of range\n", *frameSize, *frameOffset); exit(2); }
+}
+
+/* MAME's receive loop while the link is up (shared by comm_tick and read_fg). With frame sync, a board that is not
+ * the master waits here for the master's vsync message; if nothing arrives for 5 s the link counts as lost
+ * (MAME: the rx socket closed -> linkalive 2). */
+static void link_receive(int isMaster, int isSlave, int isRelay)
+{
+    int frameStart, frameSize, frameOffset, dataSize;
+    link_frame_size(&frameStart, &frameSize, &frameOffset, &dataSize);
+    DWORD t0 = GetTickCount();
+    do {
+        int recv = read_frame(dataSize);
+        while (recv > 0) {
+            int idx = link_buf[0];
+            if (idx <= link_count) {
+                for (int j = 0; j < frameSize; j++) comm_shared[frameOffset + j] = link_buf[1 + j];
+                comm_zfg ^= 1;
+                if (isSlave) send_data(link_id, frameStart, frameSize, dataSize);
+                else if (isRelay) send_frame(dataSize);
+            } else if (idx == 0xfc) {
+                link_timer = 0;
+                if (!isMaster) send_frame(dataSize);
+            }
+            recv = read_frame(dataSize);
+        }
+        if (link_timer == 1) {
+            if (GetTickCount() - t0 > 5000) { fprintf(stderr, "link: rx connection lost\n"); link_alive = 2; link_timer = 0; break; }
+            Sleep(0);
+        }
+    } while (link_timer == 1);
+}
+
+static void comm_tick(void)   /* MAME m2comm_device::comm_tick, called at vblank */
+{
+    if (!link_enable) return;
+    int frameStart, frameSize, frameOffset, dataSize;
+    link_frame_size(&frameStart, &frameSize, &frameOffset, &dataSize);
+    int isMaster = (comm_fg == 1 || comm_shared[1] == 1);
+    int isSlave = (comm_fg == 0 && comm_shared[1] == 2);
+    int isRelay = (comm_fg == 0 && comm_shared[1] == 0);
+    if (link_alive == 2) { comm_shared[0] = 0xff; return; }
+    if (link_log && link_alive == 0 && m2.frame % 60 == 0)
+        fprintf(stderr, "link: frame %llu waiting: connected %d master %d slave %d role %02x timer %d\n", (unsigned long long)m2.frame, link_connected(), isMaster, isSlave, comm_shared[1], link_timer);
+    if (link_alive == 0) {
+        comm_shared[0] = 0; comm_shared[2] = 0xff; comm_shared[3] = 0xff;
+        link_shm->listening[link_node] = 1;          /* MAME: open the rx socket / connect the tx socket */
+        if (link_connected()) {
+            comm_zfg ^= 1;
+            if (link_log && m2.frame < 372) fprintf(stderr, "link: frame %llu tick zfg -> %d\n", (unsigned long long)m2.frame, comm_zfg);
+            int recv = read_frame(dataSize);
+            while (recv > 0) {
+                int idx = link_buf[0];
+                if (idx == 0xff) {
+                    if (isMaster) { link_id = 1; link_count = link_buf[1]; link_timer = 0; }
+                    else { if (isSlave) link_buf[1]++; send_frame(dataSize); }
+                } else if (idx == 0xfe) {
+                    if (isSlave) { link_id = link_buf[1]; link_count = link_buf[2]; link_buf[1]--; send_frame(dataSize); }
+                    else if (isRelay) { link_id = 0; link_count = link_buf[2]; send_frame(dataSize); }
+                    fprintf(stderr, "link: established - id %02x of %02x (frame %llu)\n", link_id, link_count, (unsigned long long)m2.frame);
+                    link_alive = 1;
+                    comm_shared[0] = 1; comm_shared[2] = (uint8_t)link_id; comm_shared[3] = (uint8_t)link_count;
+                }
+                recv = link_alive == 0 ? read_frame(dataSize) : 0;
+            }
+            if (isMaster && link_alive == 0) {
+                if (link_timer == 1) { link_buf[0] = 0xff; link_buf[1] = 1; link_buf[2] = 0; send_frame(dataSize); }
+                else if (link_timer == 0) {
+                    link_buf[0] = 0xfe; link_buf[1] = (uint8_t)link_count; link_buf[2] = (uint8_t)link_count; send_frame(dataSize);
+                    fprintf(stderr, "link: established - id %02x of %02x (frame %llu)\n", link_id, link_count, (unsigned long long)m2.frame);
+                    link_alive = 1;
+                    comm_shared[0] = 1; comm_shared[2] = (uint8_t)link_id; comm_shared[3] = (uint8_t)link_count;
+                } else link_timer--;
+            }
+        }
+    }
+    if (link_alive == 1) {
+        link_receive(isMaster, isSlave, isRelay);
+        link_timer = link_framesync;
+        if (isMaster) {
+            send_data(link_id, frameStart, frameSize, dataSize);
+            link_buf[0] = 0xfc; link_buf[1] = 1; send_frame(dataSize);
+        }
+        link_zfg_delay = 2;
+    }
+}
+
+static void read_fg(void)     /* MAME m2comm_device::read_fg */
+{
+    if (link_zfg_delay > 0) { link_zfg_delay--; return; }
+    if (link_alive == 1)
+        link_receive(comm_fg == 1 || comm_shared[1] == 1, comm_fg == 0 && comm_shared[1] == 2, comm_fg == 0 && comm_shared[1] == 0);
+}
+
+static void cn_write(uint8_t v)  /* MAME cn_w (simulation) */
+{
+    comm_cn = v & 1;
+    if (link_node < 0) { if (!comm_cn) comm_zfg = comm_cn = comm_fg = 0; return; }
+    if (!comm_cn) { link_enable = 0; comm_zfg = comm_cn = comm_fg = 0; return; }
+    link_enable = 1; link_id = 0; link_alive = 0; link_count = 0; link_timer = 0xe8;
+    if (link_log) fprintf(stderr, "link: frame %llu CN=1\n", (unsigned long long)m2.frame);
+    memset(comm_shared, 0, sizeof comm_shared);
+    comm_shared[0x01] = 0x02;
+    comm_shared[0x12] = 0x00; comm_shared[0x13] = 0x0e;
+    comm_shared[0x14] = link_frameoffset & 0xff; comm_shared[0x15] = link_frameoffset >> 8;
+    comm_tick();
+}
+
 static void comm_byte_read(uint32_t a, uint8_t *v)
 {
     uint32_t o = a & 0xffff;
     if (o < 0x4000) *v = comm_shared[o];
     else if (o == 0x4000) *v = (uint8_t)(comm_cn | 0xfe);
-    else if (o == 0x4002) *v = (uint8_t)(comm_fg | (uint8_t)(~comm_zfg << 7) | 0x7e);
+    else if (o == 0x4002) {
+        if (link_node >= 0) read_fg();
+        *v = (uint8_t)(comm_fg | (uint8_t)(~comm_zfg << 7) | 0x7e);
+        static unsigned n;
+        if (link_log && (++n <= 40 || (n & (n - 1)) == 0 || (m2.frame >= 360 && m2.frame < 380))) fprintf(stderr, "link: frame %llu FG read #%u = %02x\n", (unsigned long long)m2.frame, n, *v);
+    }
     else *v = 0;
 }
 
@@ -219,7 +408,7 @@ static void comm_byte_write(uint32_t a, uint8_t v)
 {
     uint32_t o = a & 0xffff;
     if (o < 0x4000) comm_shared[o] = v;
-    else if (o == 0x4000) { comm_cn = v & 1; if (!comm_cn) comm_zfg = comm_cn = comm_fg = 0; }
+    else if (o == 0x4000) cn_write(v);
     else if (o == 0x4002) comm_fg = v & 1;
 }
 
@@ -262,7 +451,21 @@ static void uart_tx_step(void)
 {
     int64_t now = m2.cpu.cycles;
     if (U.hold_full && now >= U.shift_until) {
-        snd_send_byte(U.hold);
+        {   /* DEBUG: M2_SNDLOG=<file>: every byte to the sound board with its frame */
+            static FILE *sl; static int sc;
+            if (!sc) { sc = 1; const char *e = getenv("M2_SNDLOG"); if (e) sl = fopen(e, "w"); }
+            if (sl) { fprintf(sl, "%llu %02x\n", (unsigned long long)m2.frame, U.hold); fflush(sl); }
+        }
+        {   /* DEBUG: M2_SNDONLY=<frame>: from that frame, only music packets (ae 10 nn) reach the sound board.
+               The game sends 3-byte packets "ae cmd arg"; cmd 0x10 = music track (measured: area tracks at area starts) */
+            static long long only = -2; static uint8_t pk[3]; static int pn;
+            if (only == -2) { const char *e = getenv("M2_SNDONLY"); only = e ? strtoll(e, NULL, 10) : -1; }
+            if (only >= 0 && (long long)m2.frame >= only) {
+                if (U.hold == 0xae) pn = 0;
+                if (pn < 3) pk[pn++] = U.hold;
+                if (pn == 3) { if (pk[1] == 0x10) { snd_send_byte(pk[0]); snd_send_byte(pk[1]); snd_send_byte(pk[2]); } pn = 4; }
+            } else snd_send_byte(U.hold);
+        }
         U.hold_full = 0;
         U.shift_until = (U.shift_until > now ? U.shift_until : now) + UART_CHAR_CYCLES;
     }
@@ -342,6 +545,10 @@ uint32_t m2_mmio_read(I960 *c, uint32_t a, int size)
     case 0xf00000: case 0xf00004: case 0xf00008: case 0xf0000c: return timer_read((a >> 2) & 3);
     }
     if (a >= 0x9c0000 && a < 0x9c0008) return (a & 3) ? 0 : uart_read((int)((a >> 2) & 1));
+    /* MAME model2b_crx_mem maps only 0x1C00000-0x1C0001F (I/O board) and 0x1C00040 (write-only) here: the rest is
+       unmapped and reads 0. Virtual-On writes 0x4D to 0x1C00202 and reads it back to tell which I/O board is fitted
+       (0x2730): an echo would make it skip the 315-5649 inputs (docs/tps-mod-notes.md). */
+    if (a >= 0x1c00020 && a < 0x1c10000) return 0;
     if (a >= 0x1c00000 && a < 0x1c00020) {   /* 315-5649: register n at byte (n/2)*4 + (n&1)*2 */
         uint32_t v = 0;
         for (int i = 0; i < size; i++) {
@@ -395,6 +602,7 @@ void m2_mmio_write(I960 *c, uint32_t a, uint32_t v, int size)
     }
     if (a < 0x200000) return;   /* ROM */
     if (a >= 0x9c0000 && a < 0x9c0008) { if (!(a & 3)) uart_write((int)((a >> 2) & 1), (uint8_t)v); return; }
+    if (a >= 0x1c00020 && a < 0x1c10000) return;   /* unmapped (see m2_mmio_read) */
     if (a >= 0x1c00000 && a < 0x1c00020) {
         for (int i = 0; i < size; i++) {
             uint32_t b = a + (uint32_t)i, lane = b & 3;
@@ -412,6 +620,13 @@ void m2_mmio_write(I960 *c, uint32_t a, uint32_t v, int size)
 }
 
 /* ---------------- setup ---------------- */
+void save_backup(void)
+{
+    const char *p = getenv("M2_BACKUP");
+    FILE *f = p ? fopen(p, "wb") : NULL;
+    if (f) { fwrite(m2.backup, 1, 0x10000, f); fclose(f); }
+}
+
 void m2_init(const char *romdir, const char *eeprom_path)
 {
     m2io_init(eeprom_path);
@@ -428,6 +643,17 @@ void m2_init(const char *romdir, const char *eeprom_path)
     m2.lumaram = calloc(1, 0x8000);
     m2.backup = calloc(1, 0x10000);
     memset(m2.backup, 0xff, 0x10000);
+    {   /* M2_BACKUP=<file>: backup SRAM (0x1D00000) loaded from the file if it exists and saved to it at exit */
+        static const char *bpath;
+        bpath = getenv("M2_BACKUP");
+        if (bpath) {
+            FILE *f = fopen(bpath, "rb");
+            if (f) { size_t n = fread(m2.backup, 1, 0x10000, f); fclose(f); fprintf(stderr, "backup RAM: %zu bytes from %s\n", n, bpath); }
+            void save_backup(void);
+            atexit(save_backup);
+        }
+    }
+    link_init();
     I960 *c = &m2.cpu;
     map_direct(0x000000, 0x200000, m2.prog, 0x200000, 0);
     map_direct(0x200000, 0x40000, m2.ram200, 0x40000, 1);

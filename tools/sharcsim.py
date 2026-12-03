@@ -524,6 +524,11 @@ class Sim:
             elif op == 1:
                 if self.cond(cnd):
                     self.compute(bits(w, 22, 0), writes)
+            elif op == 4:  # type 7: IF cond compute, MODIFY (I, M): I += M (manual A-26)
+                if self.cond(cnd):
+                    self.compute(bits(w, 22, 0), writes)
+                    g, i, m = bits(w, 38, 38), bits(w, 32, 30), bits(w, 29, 27)
+                    self.I[i + 8 * g] = (self.I[i + 8 * g] + self.M[m + 8 * g]) & 0xFFFFFFFF
             elif op == 2:  # shiftimm, no data access
                 if self.cond(cnd):
                     sop, data, n, x = bits(w, 21, 16) << 2, bits(w, 15, 8), bits(w, 7, 4), bits(w, 3, 0)

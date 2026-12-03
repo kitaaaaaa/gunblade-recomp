@@ -45,7 +45,7 @@ static void report(void)
                     sx += x; sy += y;
                     if (x < b[0]) b[0] = x; if (x > b[1]) b[1] = x; if (y < b[2]) b[2] = y; if (y > b[3]) b[3] = y;
                 }
-                fprintf(f, "%d %d %d %04x %.2f %.2f %.2f %.2f %.2f %.2f\n", i, p->window, p->n, p->th[0], sx / p->n, sy / p->n, b[0], b[1], b[2], b[3]);
+                fprintf(f, "%d %d %d %04x %.2f %.2f %.2f %.2f %.2f %.2f %x %x %x %u\n", i, p->window, p->n, p->th[0], sx / p->n, sy / p->n, b[0], b[1], b[2], b[3], p->tag[0], p->tag[1], p->tag[2], p->tag[3]);
             }
             fclose(f);
         }
@@ -54,8 +54,8 @@ static void report(void)
         const char *d = getenv("M2_DUMP");
         if (d) {
             const struct { const char *n; uint8_t *p; size_t s; } r[] = { { "tile", m2.tile_ram, 0x10000 }, { "char", m2.char_ram, 0x80000 },
-                                                                        { "work", m2.workram, 0x100000 }, { "pal", m2.pal_page, 0x10000 } };
-            for (int i = 0; i < 4; i++) {
+                                                                        { "work", m2.workram, 0x100000 }, { "pal", m2.pal_page, 0x10000 }, { "backup", m2.backup, 0x10000 } };
+            for (int i = 0; i < 5; i++) {
                 char fn[512];
                 snprintf(fn, sizeof fn, "%s_%s.bin", d, r[i].n);
                 FILE *f = fopen(fn, "wb");
@@ -73,6 +73,7 @@ static void on_frame(void)
         extern void script_inputs(void);
         m2_inputs.in0 = m2_inputs.in1 = m2_inputs.in2 = 0xff;
         script_inputs();
+        extern void autoplay_inputs(void); autoplay_inputs();   /* M2_AUTOPLAY (src/autoplay.c) */
     }
     {   /* DEBUG: M2_AIMLOG=<file>: per frame, the inputs a0 a2 and the centre of the crosshair's polygons (texture
            header 0x00C0 in window 4) at their screen position, projected as the renderer does; "-" when none */
@@ -96,6 +97,25 @@ static void on_frame(void)
             else fprintf(f, "%llu %02x %02x - -\n", (unsigned long long)m2.frame, m2_inputs.analog[0], m2_inputs.analog[2]);
         }
     }
+    {   /* DEBUG: M2_WATCH=addr,addr,...: work RAM words (0x500000-0x5FFFFF) printed to stderr whenever one changes */
+        static uint32_t wa[16], wv[16]; static int wn = -1;
+        if (wn < 0) { wn = 0; const char *e = getenv("M2_WATCH"); while (e && *e && wn < 16) { char *q; wa[wn++] = (uint32_t)strtoul(e, &q, 16); e = *q ? q + 1 : q; } }
+        int ch = 0;
+        for (int i = 0; i < wn; i++) { uint32_t v; memcpy(&v, m2.workram + (wa[i] & 0xffffc), 4); if (v != wv[i]) { wv[i] = v; ch = 1; } }
+        if (ch) { fprintf(stderr, "watch %llu:", (unsigned long long)m2.frame); for (int i = 0; i < wn; i++) fprintf(stderr, " %06x=%08x", wa[i], wv[i]); fprintf(stderr, "\n"); }
+    }
+    {   /* DEBUG: M2_CAMLOG=<file>: per frame, the view matrix written by m2geo_cam_writer (12 floats), "-" when none */
+        static FILE *f; static int checked;
+        extern uint32_t m2geo_course_cam[12]; extern int m2geo_cam_seen;
+        if (!checked) { checked = 1; const char *d = getenv("M2_CAMLOG"); if (d) f = fopen(d, "w"); }
+        if (f) {
+            fprintf(f, "%llu", (unsigned long long)m2.frame);
+            if (m2geo_cam_seen) for (int i = 0; i < 12; i++) { float v; memcpy(&v, &m2geo_course_cam[i], 4); fprintf(f, " %.6g", v); }
+            else fprintf(f, " -");
+            fprintf(f, "\n");
+            m2geo_cam_seen = 0;
+        }
+    }
     if (m2.frame >= stop_frame) { report(); exit(0); }
 }
 
@@ -114,6 +134,11 @@ int main(int argc, char **argv)
         if ((e = getenv("M2_IN3"))) m2_inputs.in3 = (uint8_t)strtoul(e, NULL, 16);
         if ((e = getenv("M2_IN0"))) m2_inputs.in0 = (uint8_t)strtoul(e, NULL, 16);
         if ((e = getenv("M2_IN1"))) m2_inputs.in1 = (uint8_t)strtoul(e, NULL, 16);
+    }
+    {   /* DEBUG: M2_GEOTRACE=<parsed list number>: print that list's commands with their writers (src/video/m2geo.c) */
+        extern int m2geo_trace_frame;
+        const char *e = getenv("M2_GEOTRACE");
+        if (e) m2geo_trace_frame = atoi(e);
     }
     if (getenv("M2_SOUND")) { extern int snd_start(const char *, int); snd_start(roms, 0); }   /* headless; M2_WAV=file.wav records */
     m2.on_frame = on_frame;

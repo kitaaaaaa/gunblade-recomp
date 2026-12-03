@@ -207,6 +207,11 @@ class Gen:
             elif op == 2:
                 cnd = cond(k)
                 self.shiftimm(w, pre, commits)
+            elif op == 4:   # type 7: IF cond compute, MODIFY (I, M): I += M (manual A-26)
+                g, i, m = bits(w, 38, 38), bits(w, 32, 30), bits(w, 29, 27)
+                cnd = cond(k)
+                self.compute(bits(w, 22, 0), pre, commits)
+                commits.append('c->I[%d] += c->M[%d];' % (i + 8 * g, m + 8 * g))
             elif op in (6, 7):
                 b, la, j = bits(w, 39, 39), bits(w, 38, 38), bits(w, 26, 26)
                 if bits(w, 24, 24): raise Unsupported('CI')

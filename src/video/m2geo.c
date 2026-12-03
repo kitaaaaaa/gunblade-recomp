@@ -263,6 +263,7 @@ static int clip_polygon(const PV *v, int n, PV *out, Plane pl)
 }
 
 static uint8_t cur_bank;   /* bank of the object being parsed (M2GEO_BANK1_WORD) */
+static uint32_t cur_tag[4], obj_seq;   /* DEBUG/autoplay: writer return addresses of the object command, its model address, its number in the frame */
 
 static uint16_t tex16(uint32_t addr)
 {
@@ -337,6 +338,7 @@ static void process_polygon(int nv, uint32_t attr)
             p->luma = luma;
             p->texlod = texlod;
             p->bank = cur_bank;
+            memcpy(p->tag, cur_tag, sizeof cur_tag);
             for (int i = 0; i < 4; i++) p->viewport[i] = (int16_t)R.viewport[i];
             p->center[0] = (int16_t)R.center[R.center_sel][0];
             p->center[1] = (int16_t)R.center[R.center_sel][1];
@@ -640,6 +642,11 @@ static const uint32_t *geo_command(uint32_t op, const uint32_t *in, const uint32
     case 0x00: push(op >> 23); break;   /* nop */
     case 0x01: case 0x11: {             /* object data */
         uint32_t tpa = in[0], tha = in[1], oba = in[2], obc = in[3];
+        {
+            extern uint32_t geo_chain[0x8000][4];
+            const uint32_t *ch = geo_chain[(uint32_t)(in - 1 - S->bufferram) & 0x7fff];
+            cur_tag[0] = ch[0]; cur_tag[1] = ch[1]; cur_tag[2] = oba; cur_tag[3] = ++obj_seq;
+        }
         if (hud_win && head_corr_on) {   /* the HUD's 3D window: only the needle moves with the head camera */
             if (oba == 0x0082da22) {
                 float z0 = head_raw[11], z1 = G.matrix[11];
@@ -674,6 +681,7 @@ static const uint32_t *geo_command(uint32_t op, const uint32_t *in, const uint32
         cur_bank = (oba & 0x01800000) == 0x00800000 && (oba & 0x7fffff) >= M2GEO_BANK1_WORD;
         parse_object(obp, obc, (G.mode & 2) == 0, (G.mode & 1) != 0, obend);
         cur_bank = 0;
+        cur_tag[0] = cur_tag[1] = cur_tag[2] = cur_tag[3] = 0;
         break;
     }
     case 0x02: case 0x12: {             /* direct data */
@@ -814,7 +822,8 @@ static int head_prescan(const uint32_t *base, const uint32_t *in, const uint32_t
 }
 
 int m2geo_dump_frame = -1;   /* set by the host: dump this frame's commands */
-uint32_t m2geo_course_cam[12];   /* capture */
+uint32_t m2geo_course_cam[12];   /* capture: the view matrix written by m2geo_cam_writer (M2_CAMLOG in src/main.c) */
+uint32_t m2geo_cam_writer = 0x6c000; int m2geo_cam_seen;
 int m2geo_trace_frame = -1;      /* capture: M2_GEOTRACE */
 const uint16_t *m2geo_texture_ram(void) { return R.texture_ram; }   /* capture: geometrizer texture RAM (0x10000 u16) */
 static int dump_left;
@@ -838,6 +847,7 @@ void m2geo_parse(const M2GeoSources *src, M2Frame *out)
     if (m2geo_head_seen) head_corr_on = m2geo_head_correction(head_corr, m2geo_head_mat);
     else head_gap = 1;
     F->count = 0;
+    obj_seq = 0;
     F->ops = F->unknown_ops = 0;
     R.polygon_z = 1e10f;
     R.cur_window = 0;
@@ -858,7 +868,7 @@ void m2geo_parse(const M2GeoSources *src, M2Frame *out)
         {   /* capture: keep the course camera (view matrix written by the course routine) of the last list */
             extern uint32_t geo_chain[0x8000][4];
             uint32_t o = (uint32_t)(in - 1 - base);
-            if (((op >> 23) & 0x1f) == 0x0b && geo_chain[o][0] == 0x9b68c) memcpy(m2geo_course_cam, in, 48);
+            if (((op >> 23) & 0x1f) == 0x0b && geo_chain[o][0] == m2geo_cam_writer) { memcpy(m2geo_course_cam, in, 48); m2geo_cam_seen = 1; }
         }
         if (parsed - 1 == m2geo_trace_frame) {   /* capture (M2_GEOTRACE=<list>): each command with its writers, for tools/m2chars.py */
             extern uint32_t geo_chain[0x8000][4];

@@ -23,7 +23,7 @@ if [ ! work/obj/copro_gunblade.o -nt work/gen/copro_gunblade.c ]; then
   INCLUDE= "$CC" -c -O1 -std=c11 -D_CRT_SECURE_NO_WARNINGS -Wno-unused-label -Isrc/copro -o work/obj/copro_gunblade.o work/gen/copro_gunblade.c &
 fi
 wait
-for f in src/cpu/i960_rt.c src/board/model2.c src/board/m2io.c src/video/m2geo.c src/main.c src/script.c src/snd/m68k_rt.c src/snd/scsp.c src/snd/sndboard.c; do
+for f in src/cpu/i960_rt.c src/board/model2.c src/board/m2io.c src/video/m2geo.c src/main.c src/script.c src/autoplay.c src/snd/m68k_rt.c src/snd/scsp.c src/snd/sndboard.c; do
   INCLUDE= "$CC" -c -O1 -g -std=c11 -D_CRT_SECURE_NO_WARNINGS -Wno-unused-function -I$SDL/include -Isrc -o "work/obj/$(basename "$f" .c).o" "$f"
 done
 INCLUDE= "$CC" -g -o work/gunblade_boot.exe $(ls work/obj/*.o | grep -v -e main_win -e m2video -e glload -e input_win) $SDL/lib/x64/SDL3.lib -lwinmm
