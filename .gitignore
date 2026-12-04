@@ -2,6 +2,7 @@
 *
 !.gitignore
 !build.sh
+!install.bat
 !discover_loop.sh
 !src/
 !src/**
@@ -9,6 +10,7 @@
 !tests/*.c
 !tools/
 !tools/*.py
+!tools/install.ps1
 !docs/
 !docs/*.md
 # addresses the recompilers need beyond what they find on their own (found by discover_loop.sh)
