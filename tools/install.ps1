@@ -84,8 +84,12 @@ function Get-Zip($asset, $dest) {
     Remove-Item $tmp
 }
 
-$clang = Get-ChildItem -ErrorAction SilentlyContinue -Path (Join-Path $root 'tools') -Filter 'clang.exe' -Recurse -Depth 3 | Select-Object -First 1
-if (-not $clang -and -not ($env:CLANG_DIR -and (Test-Path (Join-Path $env:CLANG_DIR 'clang.exe')))) {
+# a compiler already on this PC (CLANG_DIR, tools\, PATH, Program Files\LLVM, Visual Studio's clang): each one found
+# is test-built with, so one that cannot build here (an MSVC clang without Visual Studio) does not count
+Write-Host ''
+Write-Host 'Looking for a compiler on this PC ...'
+Py tools/build.py findcc
+if ($LASTEXITCODE -ne 0) {
     $a = Get-Release 'mstorsjo/llvm-mingw' 'ucrt-x86_64\.zip$' { param($t) "llvm-mingw-$t-ucrt-x86_64.zip" }
     $mb = [math]::Round($a.size / 1MB)
     Write-Host ''

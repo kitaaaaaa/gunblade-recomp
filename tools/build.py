@@ -5,10 +5,11 @@ usage:
       copies the 17 files of MAME's gunblade set from zips or folders (found by CRC, any name) into roms/gunblade/
       and prints what is still missing
   python tools/build.py check       exit 0 when every ROM in roms/gunblade/ has the right CRC and size
+  python tools/build.py findcc      print the first clang that can build here (each one is test-compiled)
   python tools/build.py build       recompile and link gunblade.exe (and copy SDL3.dll) in the project folder
 
-Compiler: clang from tools/llvm*/bin, or CLANG_DIR, or clang on PATH (llvm-mingw, or an MSVC-target clang with
-Visual Studio's libraries). SDL3: tools/sdl3/SDL3-* (the SDL3-devel-*-VC zip). GB_JOBS = parallel compiles
+Compiler: the first clang that test-builds here, from CLANG_DIR, tools/llvm*/bin, PATH, Program Files/LLVM or Visual
+Studio's own clang (llvm-mingw, or an MSVC-target clang with Visual Studio's libraries). SDL3: tools/sdl3/SDL3-* (the SDL3-devel-*-VC zip). GB_JOBS = parallel compiles
 (default: number of CPUs).
 """
 import concurrent.futures
@@ -105,18 +106,67 @@ def cmd_import(paths):
 
 
 # ---------------- toolchain ----------------
-def find_clang():
-    cands = []
+def clang_candidates():
+    """Every clang.exe the build could use, best first: CLANG_DIR, tools/llvm*, PATH, the LLVM installer's folder,
+    the clang that comes with Visual Studio."""
+    dirs = []
     if os.environ.get('CLANG_DIR'):
-        cands.append(os.environ['CLANG_DIR'])
-    cands += sorted(glob.glob(os.path.join(ROOT, 'tools', 'llvm*', 'bin')))
-    for d in cands:
-        if os.path.isfile(os.path.join(d, 'clang.exe')):
-            return os.path.join(d, 'clang.exe')
-    c = shutil.which('clang')
-    if c:
-        return c
-    raise SystemExit('no clang found: run install.bat (it downloads LLVM into tools/), or set CLANG_DIR')
+        dirs.append(os.environ['CLANG_DIR'])
+    dirs += sorted(glob.glob(os.path.join(ROOT, 'tools', 'llvm*', 'bin')))
+    out = [os.path.join(d, 'clang.exe') for d in dirs]
+    w = shutil.which('clang')
+    if w:
+        out.append(w)
+    for pf in (os.environ.get('ProgramFiles'), os.environ.get('ProgramFiles(x86)')):
+        if pf:
+            out.append(os.path.join(pf, 'LLVM', 'bin', 'clang.exe'))
+            out += sorted(glob.glob(os.path.join(pf, 'Microsoft Visual Studio', '*', '*', 'VC', 'Tools', 'Llvm', 'x64', 'bin', 'clang.exe')), reverse=True)
+    seen, res = set(), []
+    for c in out:
+        k = os.path.normcase(os.path.abspath(c))
+        if os.path.isfile(c) and k not in seen:
+            seen.add(k)
+            res.append(c)
+    return res
+
+
+def clang_env(mingw):
+    # an MSVC-target clang finds Visual Studio's headers and libraries itself; a stale INCLUDE would confuse it
+    return dict(os.environ, INCLUDE=os.environ.get('INCLUDE', '') if mingw else '')
+
+
+def clang_target(cc):
+    t = subprocess.run([cc, '-dumpmachine'], capture_output=True, text=True).stdout.strip()
+    return t, ('mingw' in t or 'windows-gnu' in t)
+
+
+def clang_works(cc):
+    """Compile and link a small windowed C program the way the build does (C headers, winmm, GUI subsystem)."""
+    import tempfile
+    t, mingw = clang_target(cc)
+    d = tempfile.mkdtemp(prefix='gbcc')
+    try:
+        src = os.path.join(d, 't.c')
+        open(src, 'w').write('#include <stdio.h>\n#include <math.h>\n#include <windows.h>\n#include <mmsystem.h>\n'
+                             'int main(void) { printf("%f", sqrt(2.0)); return (int)timeGetTime() & 0; }\n')
+        sub = ['-mwindows'] if mingw else ['-Wl,/subsystem:windows', '-Wl,/entry:mainCRTStartup']
+        r = subprocess.run([cc, '-O1', '-std=c11', src, '-o', os.path.join(d, 't.exe'), '-lwinmm'] + sub,
+                           capture_output=True, text=True, env=clang_env(mingw))
+        return r.returncode == 0 and os.path.isfile(os.path.join(d, 't.exe'))
+    except OSError:
+        return False
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def find_clang(verbose=False):
+    for c in clang_candidates():
+        ok = clang_works(c)
+        if verbose:
+            print('  %s: %s' % (c, 'works' if ok else 'cannot build here'))
+        if ok:
+            return c
+    raise SystemExit('no working clang found: run install.bat (it downloads LLVM into tools/), or set CLANG_DIR')
 
 
 def find_sdl():
@@ -145,8 +195,7 @@ def build():
         raise SystemExit('missing or wrong ROMs in %s: %s' % (ROM_DIR, ', '.join(m)))
     cc = find_clang()
     sdl = find_sdl()
-    target = subprocess.run([cc, '-dumpmachine'], capture_output=True, text=True).stdout.strip()
-    mingw = 'mingw' in target or 'windows-gnu' in target
+    target, mingw = clang_target(cc)
     print('compiler %s (%s), SDL3 %s' % (cc, target or '?', sdl))
     py = sys.executable
     G = os.path.join('work', 'build', 'gen')
@@ -181,7 +230,7 @@ def build():
               'src/platform/input_win.c', 'src/main_win.c'):
         jobs.append((s, os.path.splitext(os.path.basename(s))[0], FL))
     # an MSVC-target clang must not see other compilers' headers in INCLUDE (build.sh clears it too)
-    env = dict(os.environ, INCLUDE=os.environ.get('INCLUDE', '') if mingw else '')
+    env = clang_env(mingw)
 
     def compile_one(j):
         s, name, flags = j
@@ -224,6 +273,12 @@ if __name__ == '__main__':
         m = missing()
         print('ready' if not m else 'missing or wrong: ' + ', '.join(m))
         sys.exit(1 if m else 0)
+    elif a == ['findcc']:
+        try:
+            print(find_clang(verbose=True))
+        except SystemExit as e:
+            print(e)
+            sys.exit(1)
     elif a == ['build']:
         build()
     else:
